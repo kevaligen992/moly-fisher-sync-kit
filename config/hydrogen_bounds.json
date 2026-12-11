@@ -1,0 +1,25 @@
+{
+  "sentinels": [-999.0, -9999.0, 99999.0],
+  "physical_bounds": {
+    "zone1_temp_c": [420.0, 980.0],
+    "zone2_temp_c": [650.0, 1220.0],
+    "hydrogen_dewpoint_c": [-65.0, 28.0],
+    "bed_thickness_mm": [2.0, 65.0],
+    "push_interval_min": [4.0, 90.0],
+    "hydrogen_flow_nm3h": [2.0, 120.0],
+    "fisher_grain_um": [0.5, 22.0]
+  },
+  "coarse_high_dewpoint_regime": {
+    "min_dewpoint_c": 2.0,
+    "min_zone2_temp_c": 940.0,
+    "min_bed_thickness_mm": 22.0,
+    "min_fisher_grain_um": 5.5,
+    "max_fisher_grain_um": 18.0
+  },
+  "tube_drift_limits": {
+    "max_peer_temp_delta_c": 85.0,
+    "max_step_jump_c": 120.0,
+    "quarantine_weight": 0.0,
+    "soft_downweight": 0.25
+  }
+}

@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moly-fisher-sync"
+version = "0.1.0"
+description = "Batch-invariant micro-batch gradient accumulation and checkpoint ledger for four-tube molybdenum hydrogen reduction furnaces"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

@@ -1,0 +1,21 @@
+{
+  "furnace_id": "MOLY-4T-02",
+  "tube_ids": ["T1", "T2", "T3", "T4"],
+  "push_window_ms": 1800000,
+  "default_micro_batch_size": 8,
+  "feature_names": [
+    "zone1_temp_c",
+    "zone2_temp_c",
+    "hydrogen_dewpoint_c",
+    "bed_thickness_mm",
+    "push_interval_min",
+    "hydrogen_flow_nm3h"
+  ],
+  "default_recipe_version": "r2026.1",
+  "initial_weights": [0.18, 0.34, 0.42, 0.25, 0.15, -0.12],
+  "initial_bias": 3.45,
+  "learning_rate": 0.04,
+  "huber_delta": 0.75,
+  "max_grad_norm": 1.5,
+  "l2_regularization": 0.002
+}
