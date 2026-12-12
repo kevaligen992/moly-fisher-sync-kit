@@ -89,8 +89,26 @@ class TestApiAndCli(unittest.TestCase):
         ok_rb = json.dumps({"batch_id": "rb-http-2", "reason": "late_sensor_fault", "expected_lock_version": 2}).encode("utf-8")
         c_ok, rb_resp = self.router.dispatch("POST", "/v1/furnace/rollback", ok_rb)
         self.assertEqual(c_ok, 200)
-        self.assertEqual(rb_resp["checkpoint"]["weights"], r1["checkpoint"]["weights"])
-        self.assertEqual(rb_resp["checkpoint"]["bias"], r1["checkpoint"]["bias"])
+
+        # Clean-run reference: a brand new pipeline that only ever sees the surviving batch b1.
+        clean = FurnaceSyncPipeline(db_path=":memory:")
+        try:
+            clean_resp = clean.process_batch(b1)
+        finally:
+            clean.close()
+        self.assertEqual(rb_resp["checkpoint"]["weights"], clean_resp["checkpoint"]["weights"])
+        self.assertEqual(rb_resp["checkpoint"]["bias"], clean_resp["checkpoint"]["bias"])
+        self.assertEqual(rb_resp["checkpoint"]["step_index"], clean_resp["checkpoint"]["step_index"])
+        # The system must hand back a verification voucher proving clean-run equivalence.
+        self.assertTrue(rb_resp["verification"]["verified"])
+        self.assertTrue(rb_resp["verification"]["clean_run_equivalence"]["weights_bit_identical"])
+
+        # Timeout-driven retry is idempotent: same verdict, same checkpoint, no 409.
+        c_retry, retry_resp = self.router.dispatch("POST", "/v1/furnace/rollback", ok_rb)
+        self.assertEqual(c_retry, 200)
+        self.assertTrue(retry_resp["idempotent_replay"])
+        self.assertEqual(retry_resp["checkpoint"]["checkpoint_id"], rb_resp["checkpoint"]["checkpoint_id"])
+        self.assertEqual(retry_resp["retraction"]["retraction_id"], rb_resp["retraction"]["retraction_id"])
 
     def test_bad_request_and_not_found_http_errors(self) -> None:
         c400, _ = self.router.dispatch("POST", "/v1/furnace/batches", b"{bad-json")

@@ -128,8 +128,25 @@ def run_fault_replay() -> dict[str, Any]:
         except OptimisticLockError:
             lock_caught = True
         rb = pipeline.rollback_batch("rb-02", "late_contaminated_shard", expected_lock_version=2)
-        restored = rb["checkpoint"]["weights"] == r1["checkpoint"]["weights"] and rb["checkpoint"]["bias"] == r1["checkpoint"]["bias"]
-        checks["late_shard_retraction_rollback"] = {"passed": lock_caught and restored, "lock_conflict_caught": lock_caught, "restored_checkpoint_exact": restored}
+        # Clean-run reference: a fresh pipeline that only trains on the surviving batch rb-01.
+        clean_pipeline = FurnaceSyncPipeline(db_path=":memory:")
+        try:
+            clean_r1 = clean_pipeline.process_batch({"batch_id": "rb-01", "recipe_version": "r2026.1", "window_id": "W1", "window_start_ms": window_start, "window_end_ms": window_start + 1800000, "boats": [b.to_dict() for b in boats[:6]]})
+        finally:
+            clean_pipeline.close()
+        restored = (
+            rb["checkpoint"]["weights"] == clean_r1["checkpoint"]["weights"]
+            and rb["checkpoint"]["bias"] == clean_r1["checkpoint"]["bias"]
+        )
+        voucher_ok = bool(rb["verification"]["verified"])
+        # A second (timeout-retry) rollback must be idempotent rather than raise a conflict.
+        rb_retry = pipeline.rollback_batch("rb-02", "late_contaminated_shard")
+        retry_ok = bool(rb_retry["idempotent_replay"]) and rb_retry["checkpoint"]["weights"] == rb["checkpoint"]["weights"]
+        checks["late_shard_retraction_rollback"] = {
+            "passed": lock_caught and restored and voucher_ok and retry_ok,
+            "lock_conflict_caught": lock_caught, "restored_checkpoint_exact": restored,
+            "clean_run_voucher_verified": voucher_ok, "retry_idempotent": retry_ok,
+        }
     finally:
         pipeline.close()
 

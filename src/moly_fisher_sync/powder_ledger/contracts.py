@@ -74,8 +74,12 @@ class RetractionRecord:
     to_checkpoint_id: int
     replayed_batch_ids: tuple[str, ...]
     created_at_ms: int
+    scope: str = "full_batch"
+    affected_tubes: tuple[str, ...] = ()
+    idempotency_key: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["replayed_batch_ids"] = list(self.replayed_batch_ids)
+        d["affected_tubes"] = list(self.affected_tubes)
         return d

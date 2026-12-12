@@ -86,7 +86,21 @@
 支持查询参数 `?recipe_version=r2026.1&limit=10`，返回最新检查点与历史快照列表。
 
 ### 2.6 `POST /v1/furnace/rollback`
-请求体包含 `batch_id`、`reason` 与可选 `expected_lock_version`，标记目标批次撤回并原子重建一致检查点，返回撤回前后的检查点差异与回执编号。
+请求体包含 `batch_id`、`reason` 与可选 `expected_lock_version`、`scope`、`idempotency_key`：
+- `scope`：`auto`（默认，由系统裁定）、`tube_level`（单/多管精准剥离）或 `full_batch`（整批回退）。
+- `idempotency_key`：客户端超时重试键；同键重复请求返回首次撤回的原记录，不产生重复检查点。
+
+标记目标批次撤回并原子重建一致检查点，返回撤回前后的检查点差异、撤回粒度裁决与核对凭证。撤回粒度裁定规则：
+- **tube_level（精准剥离）**：当故障仅落在部分炉管（温飘 `drifted_tubes` 或隔离 `quarantined`）且仍存在健康同侪炉管时，仅将故障炉管的舟皿从目标批次中剔除，健康炉管的舟皿保留；其余幸存批次一律全量、原样重放（零连坐，且不改变跨管温飘基准）。
+- **full_batch（整批回退）**：当全部在役炉管均涉故障、无健康同侪，或调用方显式要求时，整批撤销目标批次；幸存批次仍全量重放。
+
+响应中的 `verification`（核对凭证）字段：
+- `clean_run_equivalence`：重建检查点与隔离洁净重放结果在 `weights`、`bias`、`step_index`、`accumulated_weight` 上逐位一致的布尔判定。
+- `clean_reference`：洁净重放的参照参数与幸存批次签名摘要 `survivor_digest`。
+- `scope` / `affected_tubes`：实际执行的撤回粒度与受影响炉管。
+- `replay_elapsed_ms`：单遍隔离重放耗时；`voucher_digest`：凭证内容 SHA-256 摘要；`verified`：四项等价判定全部为真。
+
+撤回重试为幂等：对已撤回批次或相同 `idempotency_key` 的重复请求返回 `idempotency_replay=true` 与原始裁决/凭证，不抛 `409`、不重复写入。所有写请求（配方注册、批次提交、撤回）在进程内串行化，保证多配方并发提交互不干扰。
 
 ## 3. CLI 子命令契约
 

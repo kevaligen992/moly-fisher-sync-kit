@@ -15,8 +15,26 @@ SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS recipes (recipe_version TEXT PRIMARY KEY, config_json TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL);"
     "CREATE TABLE IF NOT EXISTS checkpoints (checkpoint_id INTEGER PRIMARY KEY AUTOINCREMENT, recipe_version TEXT NOT NULL, step_index INTEGER NOT NULL, lock_version INTEGER NOT NULL UNIQUE, weights_json TEXT NOT NULL, bias REAL NOT NULL, accumulated_weight REAL NOT NULL, batch_id TEXT NOT NULL, batch_digest TEXT NOT NULL, audit_summary_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);"
     "CREATE TABLE IF NOT EXISTS batch_receipts (batch_id TEXT PRIMARY KEY, recipe_version TEXT NOT NULL, window_id TEXT NOT NULL, payload_digest TEXT NOT NULL, status TEXT NOT NULL, checkpoint_id INTEGER NOT NULL, raw_payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, retracted_at_ms INTEGER);"
-    "CREATE TABLE IF NOT EXISTS retraction_log (retraction_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL, reason TEXT NOT NULL, from_checkpoint_id INTEGER NOT NULL, to_checkpoint_id INTEGER NOT NULL, replayed_batch_ids_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS retraction_log (retraction_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL, reason TEXT NOT NULL, from_checkpoint_id INTEGER NOT NULL, to_checkpoint_id INTEGER NOT NULL, replayed_batch_ids_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'full_batch', affected_tubes_json TEXT NOT NULL DEFAULT '[]', idempotency_key TEXT);"
 )
+
+# Columns added after the initial environment snapshot; applied idempotently for pre-existing DB files.
+_RETRACTION_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("scope", "ALTER TABLE retraction_log ADD COLUMN scope TEXT NOT NULL DEFAULT 'full_batch'"),
+    ("affected_tubes_json", "ALTER TABLE retraction_log ADD COLUMN affected_tubes_json TEXT NOT NULL DEFAULT '[]'"),
+    ("idempotency_key", "ALTER TABLE retraction_log ADD COLUMN idempotency_key TEXT"),
+)
+
+
+def _ensure_retraction_columns(conn: sqlite3.Connection) -> None:
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(retraction_log)").fetchall()}
+    for column, ddl in _RETRACTION_MIGRATIONS:
+        if column not in existing:
+            conn.execute(ddl)
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_retraction_idempotency_key "
+        "ON retraction_log(idempotency_key) WHERE idempotency_key IS NOT NULL"
+    )
 
 
 def _now_ms() -> int:
@@ -37,6 +55,7 @@ class PowderLedgerService:
                 self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(SCHEMA_SQL)
+            _ensure_retraction_columns(self._conn)
 
     def close(self) -> None:
         with self._lock:
@@ -155,18 +174,58 @@ class PowderLedgerService:
                 self._conn.execute("ROLLBACK")
                 raise
 
+    def get_retraction(self, retraction_id: int) -> RetractionRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM retraction_log WHERE retraction_id = ?", (retraction_id,),
+            ).fetchone()
+        return None if row is None else self._row_to_retraction(row)
+
+    def get_retraction_for_batch(self, batch_id: str) -> RetractionRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM retraction_log WHERE batch_id = ? ORDER BY retraction_id DESC LIMIT 1",
+                (batch_id,),
+            ).fetchone()
+        return None if row is None else self._row_to_retraction(row)
+
     def record_retraction_checkpoint(
         self, retracted_batch_id: str, reason: str, recipe_version: str, new_step_index: int,
         new_weights: tuple[float, ...], new_bias: float, new_accumulated_weight: float,
         replayed_batch_ids: list[str], audit_summary: dict[str, Any], expected_lock_version: int | None = None,
-    ) -> tuple[CheckpointSnapshot, RetractionRecord]:
+        scope: str = "full_batch", affected_tubes: tuple[str, ...] = (),
+        idempotency_key: str | None = None,
+    ) -> tuple[CheckpointSnapshot, RetractionRecord, bool]:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                # Idempotent retry path: a completed retraction with the same key returns the
+                # original records verbatim, so a timed-out caller can safely re-issue the request.
+                if idempotency_key is not None:
+                    dup = self._conn.execute(
+                        "SELECT * FROM retraction_log WHERE idempotency_key = ?", (idempotency_key,),
+                    ).fetchone()
+                    if dup is not None:
+                        ckpt_row = self._conn.execute(
+                            "SELECT * FROM checkpoints WHERE checkpoint_id = ?", (dup["to_checkpoint_id"],),
+                        ).fetchone()
+                        self._conn.execute("COMMIT")
+                        return self._row_to_checkpoint(ckpt_row), self._row_to_retraction(dup), False
+
                 target = self._conn.execute("SELECT * FROM batch_receipts WHERE batch_id = ?", (retracted_batch_id,)).fetchone()
                 if target is None:
                     raise LedgerNotFoundError(f"Batch not found: {retracted_batch_id}")
                 if target["status"] == "retracted":
+                    existing = self._conn.execute(
+                        "SELECT * FROM retraction_log WHERE batch_id = ? ORDER BY retraction_id DESC LIMIT 1",
+                        (retracted_batch_id,),
+                    ).fetchone()
+                    if existing is not None:
+                        ckpt_row = self._conn.execute(
+                            "SELECT * FROM checkpoints WHERE checkpoint_id = ?", (existing["to_checkpoint_id"],),
+                        ).fetchone()
+                        self._conn.execute("COMMIT")
+                        return self._row_to_checkpoint(ckpt_row), self._row_to_retraction(existing), False
                     raise IdempotencyConflictError(f"Batch {retracted_batch_id} has already been retracted")
                 cur_lv = int(self._conn.execute("SELECT COALESCE(MAX(lock_version), 0) AS lv FROM checkpoints").fetchone()["lv"])
                 if expected_lock_version is not None and expected_lock_version != cur_lv:
@@ -178,11 +237,15 @@ class PowderLedgerService:
                 self._conn.execute("UPDATE batch_receipts SET status = 'retracted', retracted_at_ms = ? WHERE batch_id = ?", (ts, retracted_batch_id))
                 ckpt = self._insert_checkpoint(recipe_version, new_step_index, cur_lv + 1, new_weights, new_bias, new_accumulated_weight, f"rollback:{retracted_batch_id}", f"retracted:{retracted_batch_id}", audit_summary, ts)
                 rcur = self._conn.execute(
-                    "INSERT INTO retraction_log (batch_id, reason, from_checkpoint_id, to_checkpoint_id, replayed_batch_ids_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
-                    (retracted_batch_id, reason, from_id, ckpt.checkpoint_id, json.dumps(replayed_batch_ids, ensure_ascii=True), ts),
+                    "INSERT INTO retraction_log (batch_id, reason, from_checkpoint_id, to_checkpoint_id, replayed_batch_ids_json, created_at_ms, scope, affected_tubes_json, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (retracted_batch_id, reason, from_id, ckpt.checkpoint_id, json.dumps(replayed_batch_ids, ensure_ascii=True), ts,
+                     scope, json.dumps(list(affected_tubes), ensure_ascii=True), idempotency_key),
                 )
                 self._conn.execute("COMMIT")
-                return ckpt, RetractionRecord(int(rcur.lastrowid), retracted_batch_id, reason, from_id, ckpt.checkpoint_id, tuple(replayed_batch_ids), ts)
+                row = self._conn.execute(
+                    "SELECT * FROM retraction_log WHERE retraction_id = ?", (rcur.lastrowid,),
+                ).fetchone()
+                return ckpt, self._row_to_retraction(row), True
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
@@ -194,6 +257,18 @@ class PowderLedgerService:
             tuple(float(w) for w in json.loads(row["weights_json"])), float(row["bias"]),
             float(row["accumulated_weight"]), row["batch_id"], row["batch_digest"],
             json.loads(row["audit_summary_json"]), int(row["created_at_ms"]),
+        )
+
+    @staticmethod
+    def _row_to_retraction(row: sqlite3.Row) -> RetractionRecord:
+        columns = row.keys()
+        return RetractionRecord(
+            int(row["retraction_id"]), row["batch_id"], row["reason"],
+            int(row["from_checkpoint_id"]), int(row["to_checkpoint_id"]),
+            tuple(json.loads(row["replayed_batch_ids_json"])), int(row["created_at_ms"]),
+            scope=str(row["scope"]) if "scope" in columns else "full_batch",
+            affected_tubes=tuple(json.loads(row["affected_tubes_json"])) if "affected_tubes_json" in columns else (),
+            idempotency_key=(row["idempotency_key"] if "idempotency_key" in columns else None),
         )
 
     @staticmethod

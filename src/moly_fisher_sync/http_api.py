@@ -82,10 +82,14 @@ class FurnaceHttpRouter:
                     raise ValueError("batch_id is required")
                 reason = str(payload.get("reason", "late_shard_retraction"))
                 expected_lv = payload.get("expected_lock_version")
+                scope = payload.get("scope")
+                idempotency_key = payload.get("idempotency_key")
                 result = self.pipeline.rollback_batch(
                     batch_id=str(batch_id),
                     reason=reason,
                     expected_lock_version=None if expected_lv is None else int(expected_lv),
+                    scope=None if scope is None else str(scope),
+                    idempotency_key=None if idempotency_key is None else str(idempotency_key),
                 )
                 return 200, result
 

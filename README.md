@@ -49,7 +49,7 @@ PYTHONPATH=src python3 -m moly_fisher_sync serve --host 127.0.0.1 --port 18541 -
 - `POST /v1/furnace/recipes`：注册或切换还原工艺规则版本（含特征缩放基线与学习率配置）。
 - `POST /v1/furnace/batches`：提交四管炉舟皿批次，执行批不变微批梯度累积并写入幂等回执与检查点。
 - `GET /v1/furnace/snapshots`：按工艺版本或最新状态查询费氏粒度模型检查点与残差对账摘要。
-- `POST /v1/furnace/rollback`：撤回指定迟到或受污染舟皿批次，并原子回滚或重放至一致检查点。
+- `POST /v1/furnace/rollback`：撤回指定迟到或受污染舟皿批次，由系统裁定撤回粒度（单/多管精准剥离 `tube_level` 或整批回退 `full_batch`），在隔离上下文中单遍洁净重放并原子重建一致检查点；支持 `scope`、`idempotency_key`，超时重试幂等并返回洁净跑法逐位等价的核对凭证。
 
 ## 可选容器化部署
 

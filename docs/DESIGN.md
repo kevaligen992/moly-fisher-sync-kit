@@ -61,7 +61,18 @@ grain_audit
 - `recipes` 表保存工艺代次、缩放基线与超参数。
 - `batch_receipts` 表通过 `batch_id` 与载荷摘要实现严格幂等，拒绝同号异载写入。
 - `checkpoints` 表维护单调递增 `lock_version`，写入时校验 `expected_lock_version` 实现乐观锁并发控制。
-- `retraction_log` 表记录迟到舟皿撤回动作，支持回退至历史快照并按规范顺序重放剩余有效批次。
+- `retraction_log` 表记录迟到舟皿撤回动作，支持回退至历史快照并按规范顺序重放剩余有效批次；新增 `scope`、`affected_tubes_json`、`idempotency_key` 列（对旧库通过幂等 `ALTER TABLE` 迁移），并对 `idempotency_key` 建部分唯一索引。
+
+### 3.7 撤回粒度裁定与隔离洁净重放
+撤回（rollback）由 `FurnaceSyncPipeline` 在单一进程级写锁 `_write_lock` 下执行，配方注册、批次提交与撤回共享同一把可重入锁，彻底消除多配方并发提交对共享缩放器缓存与梯度累积器的交叉污染。
+
+撤回粒度由系统依据目标批次的故障足迹裁定（`_adjudicate_retraction_scope`）：
+- 故障仅涉及部分炉管且存在健康同侪时判为 `tube_level`：仅把故障炉管舟皿从**目标批次**剔除，目标批的健康炉管舟皿保留；其余幸存批次全量原样重放。这样既精准剥离单管热电偶温飘、又不连坐健康炉管，也不动摇跨管温飘基准（重放始终保留跨管横向校验）。
+- 全部在役炉管涉故障或调用方显式要求时判为 `full_batch`：整批撤销目标批，幸存批次仍全量重放。
+
+重放在一次性隔离数值上下文（全新 `HydroScaleService` / `FurnaceGuardService` / `FisherStepService`）中完成，不触碰在线服务的缩放器 profile 缓存与累积器。缩放器严格镜像在线生命周期：每个隔离上下文在首个幸存批拟合一次 profile，后续批次复用，避免旧实现复用“已撤回批污染的缓存 profile”导致连续多批回滚后粒度权重偏离洁净结果。整个恢复只做**单遍**线性重放，逐批捕获确定性归约签名链并生成 `survivor_digest`，核对凭证（verification voucher）复用该遍结果做逐位等价核对，不引入第二遍全量重放，从而将恢复耗时控制为 O(幸存批数)、峰值内存有界。
+
+撤回写入通过 `idempotency_key`（缺省回退为 `rollback:<batch_id>`）实现幂等：超时重试或对已撤回批次的重复请求直接返回首次裁决、检查点与凭证，不产生重复检查点、不抛冲突错误。
 
 ## 4. 演进路线（二期扩展能力）
 

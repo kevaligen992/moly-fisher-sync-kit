@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -48,18 +49,22 @@ class TestPowderLedger(unittest.TestCase):
     def test_retraction_and_rollback_checkpoint_recorded_atomically(self) -> None:
         self._commit("b-keep", "d1", 1, bias=3.4)
         self._commit("b-late", "d2", 2, bias=5.0)
-        ckpt, ret = self.ledger.record_retraction_checkpoint(
+        ckpt, ret, created = self.ledger.record_retraction_checkpoint(
             "b-late", "contaminated_tube_t3", "r2026.1", 1,
             (0.1, 0.2, 0.3, 0.4, 0.5, 0.6), 3.4, 4.0, ["b-keep"], {"replayed": 1}, expected_lock_version=2,
         )
+        self.assertTrue(created)
         self.assertEqual(ckpt.lock_version, 3)
         self.assertEqual(ret.batch_id, "b-late")
         self.assertEqual(ret.replayed_batch_ids, ("b-keep",))
         self.assertEqual(self.ledger.get_batch_receipt("b-late").status, "retracted")
-        with self.assertRaises(IdempotencyConflictError):
-            self.ledger.record_retraction_checkpoint(
-                "b-late", "double_retract", "r2026.1", 1, (0.1,) * 6, 3.4, 4.0, ["b-keep"], {},
-            )
+        # Idempotent retry of an already-retracted batch returns the stored record instead of raising.
+        ckpt_again, ret_again, created_again = self.ledger.record_retraction_checkpoint(
+            "b-late", "double_retract", "r2026.1", 1, (0.1,) * 6, 3.4, 4.0, ["b-keep"], {},
+        )
+        self.assertFalse(created_again)
+        self.assertEqual(ret_again.retraction_id, ret.retraction_id)
+        self.assertEqual(ckpt_again.checkpoint_id, ckpt.checkpoint_id)
 
     def test_recipe_registration_idempotency_and_activation(self) -> None:
         rec, created = self.ledger.register_recipe("r2026.1", {"learning_rate": 0.04, "huber_delta": 0.75})
@@ -91,6 +96,61 @@ class TestPowderLedger(unittest.TestCase):
                 self.assertEqual(latest.lock_version, 1)
             finally:
                 l2.close()
+
+    def test_legacy_retraction_schema_migrates_and_supports_idempotent_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = str(Path(tmpdir) / "legacy.sqlite3")
+            legacy = sqlite3.connect(db_file)
+            try:
+                legacy.executescript(
+                    "CREATE TABLE recipes (recipe_version TEXT PRIMARY KEY, config_json TEXT NOT NULL,"
+                    " is_active INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL);"
+                    "CREATE TABLE checkpoints (checkpoint_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    " recipe_version TEXT NOT NULL, step_index INTEGER NOT NULL, lock_version INTEGER NOT NULL UNIQUE,"
+                    " weights_json TEXT NOT NULL, bias REAL NOT NULL, accumulated_weight REAL NOT NULL,"
+                    " batch_id TEXT NOT NULL, batch_digest TEXT NOT NULL, audit_summary_json TEXT NOT NULL,"
+                    " created_at_ms INTEGER NOT NULL);"
+                    "CREATE TABLE batch_receipts (batch_id TEXT PRIMARY KEY, recipe_version TEXT NOT NULL,"
+                    " window_id TEXT NOT NULL, payload_digest TEXT NOT NULL, status TEXT NOT NULL,"
+                    " checkpoint_id INTEGER NOT NULL, raw_payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL,"
+                    " retracted_at_ms INTEGER);"
+                    "CREATE TABLE retraction_log (retraction_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL,"
+                    " reason TEXT NOT NULL, from_checkpoint_id INTEGER NOT NULL, to_checkpoint_id INTEGER NOT NULL,"
+                    " replayed_batch_ids_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);"
+                    "INSERT INTO recipes VALUES ('r-legacy', '{}', 1, 1000);"
+                )
+                legacy.commit()
+            finally:
+                legacy.close()
+
+            migrated = PowderLedgerService(db_path=db_file)
+            try:
+                migrated.commit_batch_checkpoint(
+                    "lg-1", "r-legacy", "W1", "d-lg", {"id": "lg-1"}, 1,
+                    (0.2, 0.3, 0.4, 0.2, 0.1, -0.1), 3.5, 6.0, {},
+                )
+                ckpt1, ret1, created1 = migrated.record_retraction_checkpoint(
+                    "lg-1", "legacy", "r-legacy", 0, (0.1,) * 6, 3.0, 0.0, [], {},
+                    scope="tube_level", affected_tubes=("T4",), idempotency_key="lg-key",
+                )
+                self.assertTrue(created1)
+                self.assertEqual(ret1.scope, "tube_level")
+                self.assertEqual(ret1.affected_tubes, ("T4",))
+                # Idempotent retry over the migrated schema returns the stored record.
+                _, ret2, created2 = migrated.record_retraction_checkpoint(
+                    "lg-1", "legacy", "r-legacy", 0, (0.1,) * 6, 3.0, 0.0, [], {},
+                    idempotency_key="lg-key",
+                )
+                self.assertFalse(created2)
+                self.assertEqual(ret2.retraction_id, ret1.retraction_id)
+            finally:
+                migrated.close()
+            # Reopening must not fail: the column/index migration is idempotent.
+            reopened = PowderLedgerService(db_path=db_file)
+            try:
+                self.assertEqual(reopened.get_latest_lock_version(), ckpt1.lock_version)
+            finally:
+                reopened.close()
 
     def test_unknown_recipe_and_batch_raise_not_found(self) -> None:
         with self.assertRaises(LedgerNotFoundError):
